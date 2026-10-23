@@ -11,7 +11,9 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::api::auth::{self, Pkce, School, Session};
 use crate::api::browser::{self, Method};
 use crate::api::client::KretaClient;
-use crate::api::models::{self, Absence, Exam, Grade, Homework, Lesson, Note, Student};
+use crate::api::models::{
+    self, Absence, DktFile, DktKind, DktSubmission, DktTask, Exam, Grade, Homework, Lesson, Note, Student,
+};
 use crate::stats::{self, SubjectStats};
 use crate::store::{self, RawData};
 
@@ -28,7 +30,13 @@ pub enum Msg {
     Schools(String, Result<Vec<School>, String>),
     Fetched(Kind, Result<Value, String>),
     Week(NaiveDate, Result<Value, String>),
+    /// Submission, teacher's files and own files of an opened DKT task.
+    DktDetail(DktKey, Result<(Value, Value, Value), String>),
+    /// A DKT action finished; `Ok` carries the status message.
+    DktDone(DktKey, Result<String, String>),
 }
+
+pub type DktKey = (DktKind, i64);
 
 #[derive(Debug, Clone, Copy)]
 pub enum Kind {
@@ -38,6 +46,8 @@ pub enum Kind {
     Exams,
     Homework,
     Notes,
+    DktHomework,
+    DktClasswork,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,11 +57,13 @@ pub enum Tab {
     Timetable,
     Absences,
     Tasks,
+    Dkt,
     Stats,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 6] = [Tab::Overview, Tab::Grades, Tab::Timetable, Tab::Absences, Tab::Tasks, Tab::Stats];
+    pub const ALL: [Tab; 7] =
+        [Tab::Overview, Tab::Grades, Tab::Timetable, Tab::Absences, Tab::Tasks, Tab::Dkt, Tab::Stats];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -60,6 +72,7 @@ impl Tab {
             Tab::Timetable => "Órarend",
             Tab::Absences => "Hiányzások",
             Tab::Tasks => "Teendők",
+            Tab::Dkt => "DKT",
             Tab::Stats => "Statisztika",
         }
     }
@@ -110,6 +123,7 @@ pub struct Data {
     pub exams: Vec<Exam>,
     pub homework: Vec<Homework>,
     pub notes: Vec<Note>,
+    pub dkt: Vec<DktTask>,
     /// Keyed by the Monday of the week.
     pub weeks: BTreeMap<NaiveDate, Vec<Lesson>>,
 }
@@ -125,6 +139,7 @@ impl Data {
             exams: models::exams(&raw.exams),
             homework: models::homework(&raw.homework),
             notes: models::notes(&raw.notes),
+            dkt: models::dkt_tasks(&raw.dkt_homework, &raw.dkt_classwork),
             weeks: raw.timetable.iter().filter_map(|(k, v)| Some((k.parse().ok()?, models::lessons(v)))).collect(),
         }
     }
@@ -141,6 +156,23 @@ impl Data {
         }
         by_day.into_iter().next()
     }
+}
+
+/// An opened DKT task. `submission` is `None` while loading.
+pub struct DktDetail {
+    pub key: DktKey,
+    pub submission: Option<DktSubmission>,
+    pub files: Vec<DktFile>,
+    pub own_files: Vec<DktFile>,
+}
+
+pub enum DktInput {
+    /// Answer text being edited.
+    Text(String),
+    /// Path of a file to attach.
+    Path(String),
+    ConfirmSubmit,
+    ConfirmDelete(DktFile),
 }
 
 pub enum Screen {
@@ -176,6 +208,12 @@ pub struct App {
 
     pub absence_idx: usize,
     pub tasks_scroll: u16,
+
+    pub dkt_idx: usize,
+    pub dkt_open: Option<DktDetail>,
+    /// Selection over the opened task's files, teacher's first, then own.
+    pub dkt_file_idx: usize,
+    pub dkt_input: Option<DktInput>,
 }
 
 pub fn monday_of(d: NaiveDate) -> NaiveDate {
@@ -217,6 +255,10 @@ impl App {
             lesson_row: 0,
             absence_idx: 0,
             tasks_scroll: 0,
+            dkt_idx: 0,
+            dkt_open: None,
+            dkt_file_idx: 0,
+            dkt_input: None,
         };
         if app.client.is_some() {
             app.refresh();
@@ -288,27 +330,16 @@ impl App {
     }
 
     pub fn refresh(&mut self) {
-        let Some(c) = self.client.clone() else {
+        if self.client.is_none() {
             if self.demo {
                 self.set_status("Demó mód – nincs mit frissíteni", false);
             }
             return;
-        };
-        let since = Local::now().date_naive() - Days::new(14);
-        for kind in [Kind::Student, Kind::Grades, Kind::Absences, Kind::Exams, Kind::Homework, Kind::Notes] {
-            let c = c.clone();
-            self.spawn(async move {
-                let res = match kind {
-                    Kind::Student => c.student().await,
-                    Kind::Grades => c.grades().await,
-                    Kind::Absences => c.absences().await,
-                    Kind::Exams => c.exams().await,
-                    Kind::Homework => c.homework(since).await,
-                    Kind::Notes => c.notes().await,
-                };
-                Msg::Fetched(kind, res.map_err(|e| format!("{e:#}")))
-            });
         }
+        for kind in [Kind::Student, Kind::Grades, Kind::Absences, Kind::Exams, Kind::Homework, Kind::Notes] {
+            self.fetch(kind);
+        }
+        self.fetch_dkt();
         let this_week = monday_of(Local::now().date_naive());
         let mut weeks = vec![this_week, this_week + Days::new(7)];
         if !weeks.contains(&self.week) {
@@ -317,6 +348,29 @@ impl App {
         for w in weeks {
             self.fetch_week(w);
         }
+    }
+
+    fn fetch(&mut self, kind: Kind) {
+        let Some(c) = self.client.clone() else { return };
+        let since = Local::now().date_naive() - Days::new(14);
+        self.spawn(async move {
+            let res = match kind {
+                Kind::Student => c.student().await,
+                Kind::Grades => c.grades().await,
+                Kind::Absences => c.absences().await,
+                Kind::Exams => c.exams().await,
+                Kind::Homework => c.homework(since).await,
+                Kind::Notes => c.notes().await,
+                Kind::DktHomework => c.dkt_get("/intezmenyek/tanulok/hazifeladatok").await,
+                Kind::DktClasswork => c.dkt_get("/intezmenyek/tanulok/oraifeladatok").await,
+            };
+            Msg::Fetched(kind, res.map_err(|e| format!("{e:#}")))
+        });
+    }
+
+    fn fetch_dkt(&mut self) {
+        self.fetch(Kind::DktHomework);
+        self.fetch(Kind::DktClasswork);
     }
 
     fn fetch_week(&mut self, monday: NaiveDate) {
@@ -390,6 +444,35 @@ impl App {
                 }
                 return;
             }
+            Msg::DktDetail(key, res) => {
+                self.pending = self.pending.saturating_sub(1);
+                let Some(open) = self.dkt_open.as_mut().filter(|o| o.key == key) else { return };
+                match res {
+                    Ok((sub, files, own)) => {
+                        open.submission = Some(DktSubmission::from_json(&sub));
+                        open.files = models::dkt_files(&files);
+                        open.own_files = models::dkt_files(&own);
+                        self.dkt_file_idx = self.dkt_file_idx.min(self.dkt_file_count().saturating_sub(1));
+                    }
+                    Err(e) => {
+                        self.dkt_open = None;
+                        self.set_status(format!("DKT: {e}"), true);
+                    }
+                }
+                return;
+            }
+            Msg::DktDone(key, res) => {
+                self.pending = self.pending.saturating_sub(1);
+                match res {
+                    Ok(msg) => self.set_status(msg, false),
+                    Err(e) => self.set_status(format!("DKT: {e}"), true),
+                }
+                if self.dkt_open.as_ref().is_some_and(|o| o.key == key) {
+                    self.load_dkt_detail(key);
+                }
+                self.fetch_dkt();
+                return;
+            }
             Msg::Fetched(kind, res) => match res {
                 Ok(v) => {
                     let slot = match kind {
@@ -399,6 +482,8 @@ impl App {
                         Kind::Exams => &mut self.raw.exams,
                         Kind::Homework => &mut self.raw.homework,
                         Kind::Notes => &mut self.raw.notes,
+                        Kind::DktHomework => &mut self.raw.dkt_homework,
+                        Kind::DktClasswork => &mut self.raw.dkt_classwork,
                     };
                     *slot = v;
                 }
@@ -418,7 +503,7 @@ impl App {
             self.raw.fetched_at = Some(Local::now());
             if let Err(e) = store::save_cache(&self.raw) {
                 self.set_status(format!("Gyorsítótár mentése sikertelen: {e}"), true);
-            } else if !self.status.as_ref().is_some_and(|s| s.1 && s.2.elapsed().as_secs() < 5) {
+            } else if !self.status.as_ref().is_some_and(|s| s.2.elapsed().as_secs() < 5) {
                 self.set_status("Frissítve", false);
             }
         }
@@ -427,6 +512,7 @@ impl App {
     fn clamp_selection(&mut self) {
         self.subject_idx = self.subject_idx.min(self.data.subjects.len().saturating_sub(1));
         self.absence_idx = self.absence_idx.min(self.data.absences.len().saturating_sub(1));
+        self.dkt_idx = self.dkt_idx.min(self.data.dkt.len().saturating_sub(1));
     }
 
     // ---- input -----------------------------------------------------------
@@ -455,6 +541,10 @@ impl App {
             self.sim_key(key);
             return;
         }
+        if self.dkt_input.is_some() {
+            self.dkt_input_key(key);
+            return;
+        }
         match key.code {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('?') => self.show_help = true,
@@ -462,12 +552,13 @@ impl App {
             KeyCode::Char('L') => self.confirm_logout = true,
             KeyCode::Tab => self.tab = Tab::ALL[(self.tab.index() + 1) % Tab::ALL.len()],
             KeyCode::BackTab => self.tab = Tab::ALL[(self.tab.index() + Tab::ALL.len() - 1) % Tab::ALL.len()],
-            KeyCode::Char(c @ '1'..='6') => self.tab = Tab::ALL[c as usize - '1' as usize],
+            KeyCode::Char(c @ '1'..='7') => self.tab = Tab::ALL[c as usize - '1' as usize],
             _ => match self.tab {
                 Tab::Grades => self.grades_key(key),
                 Tab::Timetable => self.timetable_key(key),
                 Tab::Absences => self.absences_key(key),
                 Tab::Tasks => self.tasks_key(key),
+                Tab::Dkt => self.dkt_key(key),
                 Tab::Overview | Tab::Stats => {}
             },
         }
@@ -738,5 +829,214 @@ impl App {
             KeyCode::Char('g') | KeyCode::Home => self.tasks_scroll = 0,
             _ => {}
         }
+    }
+
+    // ---- DKT -------------------------------------------------------------
+
+    /// The opened task, or else the selected one.
+    pub fn dkt_task(&self) -> Option<&DktTask> {
+        match &self.dkt_open {
+            Some(o) => self.data.dkt.iter().find(|t| (t.kind, t.id) == o.key),
+            None => self.data.dkt.get(self.dkt_idx),
+        }
+    }
+
+    pub fn dkt_file_count(&self) -> usize {
+        self.dkt_open.as_ref().map_or(0, |o| o.files.len() + o.own_files.len())
+    }
+
+    /// The selected file of the opened task, and whether it's one of the student's own.
+    pub fn dkt_selected_file(&self) -> Option<(&DktFile, bool)> {
+        let o = self.dkt_open.as_ref()?;
+        match o.files.get(self.dkt_file_idx) {
+            Some(f) => Some((f, false)),
+            None => o.own_files.get(self.dkt_file_idx - o.files.len()).map(|f| (f, true)),
+        }
+    }
+
+    fn load_dkt_detail(&mut self, key: DktKey) {
+        let Some(c) = self.client.clone() else { return };
+        let (kind, id) = key;
+        self.spawn(async move {
+            let res = async {
+                let sub = c.dkt_submission(kind, id).await?;
+                let sub_id = sub.get("id").and_then(Value::as_i64).unwrap_or_default();
+                let files = c.dkt_task_files(kind, id).await?;
+                let own = c.dkt_submission_files(kind, sub_id).await?;
+                Ok::<_, anyhow::Error>((sub, files, own))
+            };
+            Msg::DktDetail(key, res.await.map_err(|e| format!("{e:#}")))
+        });
+    }
+
+    fn dkt_key(&mut self, key: KeyEvent) {
+        if self.dkt_open.is_none() {
+            let n = self.data.dkt.len();
+            match key.code {
+                KeyCode::Char('j') | KeyCode::Down => self.dkt_idx = (self.dkt_idx + 1).min(n.saturating_sub(1)),
+                KeyCode::Char('k') | KeyCode::Up => self.dkt_idx = self.dkt_idx.saturating_sub(1),
+                KeyCode::Char('g') | KeyCode::Home => self.dkt_idx = 0,
+                KeyCode::Char('G') | KeyCode::End => self.dkt_idx = n.saturating_sub(1),
+                KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => {
+                    let Some(t) = self.data.dkt.get(self.dkt_idx) else { return };
+                    if self.client.is_none() {
+                        self.set_status("Demó módban a DKT feladatok nem nyithatók meg", false);
+                        return;
+                    }
+                    let key = (t.kind, t.id);
+                    self.dkt_open = Some(DktDetail { key, submission: None, files: Vec::new(), own_files: Vec::new() });
+                    self.dkt_file_idx = 0;
+                    self.load_dkt_detail(key);
+                }
+                _ => {}
+            }
+            return;
+        }
+        let ready = self.dkt_open.as_ref().is_some_and(|o| o.submission.is_some());
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('h') | KeyCode::Left => self.dkt_open = None,
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.dkt_file_idx = (self.dkt_file_idx + 1).min(self.dkt_file_count().saturating_sub(1))
+            }
+            KeyCode::Char('k') | KeyCode::Up => self.dkt_file_idx = self.dkt_file_idx.saturating_sub(1),
+            KeyCode::Enter | KeyCode::Char('d') => self.dkt_download(),
+            KeyCode::Char('e') if ready => {
+                let text = self.dkt_open.as_ref().and_then(|o| o.submission.as_ref()).map(|s| s.text.clone());
+                self.dkt_input = Some(DktInput::Text(text.unwrap_or_default()));
+            }
+            KeyCode::Char('a') if ready => {
+                if self.dkt_task().is_some_and(|t| t.attachments_allowed) {
+                    self.dkt_input = Some(DktInput::Path("~/".into()));
+                } else {
+                    self.set_status("Ehhez a feladathoz nem lehet fájlt csatolni", true);
+                }
+            }
+            KeyCode::Char('x') if ready => match self.dkt_selected_file() {
+                Some((f, true)) => self.dkt_input = Some(DktInput::ConfirmDelete(f.clone())),
+                _ => self.set_status("Csak a saját csatolmányod törölheted", true),
+            },
+            KeyCode::Char('b') if ready => self.dkt_input = Some(DktInput::ConfirmSubmit),
+            _ => {}
+        }
+    }
+
+    fn dkt_input_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let Some(input) = &mut self.dkt_input else { return };
+        let multiline = matches!(input, DktInput::Text(_));
+        match input {
+            DktInput::ConfirmSubmit | DktInput::ConfirmDelete(_) => {
+                let yes = matches!(key.code, KeyCode::Char('i' | 'I' | 'y' | 'Y') | KeyCode::Enter);
+                match self.dkt_input.take() {
+                    Some(DktInput::ConfirmSubmit) if yes => self.dkt_action(|c, kind, _, sub| async move {
+                        c.dkt_submit(kind, sub).await.map(|_| "Beküldve".to_owned())
+                    }),
+                    Some(DktInput::ConfirmDelete(f)) if yes => self.dkt_action(move |c, kind, _, sub| async move {
+                        c.dkt_delete_file(kind, sub, f.id).await.map(|_| format!("Törölve: {}", f.name))
+                    }),
+                    _ => {}
+                }
+            }
+            // ponytail: append-only editing (no cursor movement); a real editor widget if people need it.
+            DktInput::Text(text) | DktInput::Path(text) => match key.code {
+                KeyCode::Esc => self.dkt_input = None,
+                KeyCode::Backspace => {
+                    text.pop();
+                }
+                KeyCode::Char('u') if ctrl => text.clear(),
+                KeyCode::Char('s') if ctrl => self.dkt_finish_input(),
+                KeyCode::Char(c) if !ctrl => text.push(c),
+                KeyCode::Enter if multiline => text.push('\n'),
+                KeyCode::Enter => self.dkt_finish_input(),
+                _ => {}
+            },
+        }
+    }
+
+    fn dkt_finish_input(&mut self) {
+        match self.dkt_input.take() {
+            Some(DktInput::Text(text)) => {
+                let html = models::to_html(text.trim_end());
+                self.dkt_action(move |c, kind, _, sub| async move {
+                    c.dkt_save_text(kind, sub, &html).await.map(|_| "Válasz elmentve (még nincs beküldve)".to_owned())
+                });
+            }
+            Some(DktInput::Path(raw)) => {
+                let path = match raw.trim().strip_prefix("~/") {
+                    Some(rest) => dirs::home_dir().unwrap_or_default().join(rest),
+                    None => std::path::PathBuf::from(raw.trim()),
+                };
+                if !path.is_file() {
+                    self.set_status(format!("Nincs ilyen fájl: {}", path.display()), true);
+                    self.dkt_input = Some(DktInput::Path(raw));
+                    return;
+                }
+                self.dkt_action(move |c, kind, task, sub| async move {
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    c.dkt_attach(kind, task, sub, &path).await.map(|_| format!("Csatolva: {name}"))
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// Runs `f(client, kind, task id, submission id)` for the opened task, then reloads it.
+    fn dkt_action<F, Fut>(&mut self, f: F)
+    where
+        F: FnOnce(KretaClient, DktKind, i64, i64) -> Fut,
+        Fut: Future<Output = anyhow::Result<String>> + Send + 'static,
+    {
+        let (Some(c), Some(open)) = (self.client.clone(), &self.dkt_open) else { return };
+        let Some(sub) = &open.submission else { return };
+        let (key, sub_id) = (open.key, sub.id);
+        let fut = f(c, key.0, key.1, sub_id);
+        self.spawn(async move { Msg::DktDone(key, fut.await.map_err(|e| format!("{e:#}"))) });
+    }
+
+    fn dkt_download(&mut self) {
+        let (Some(c), Some(open)) = (self.client.clone(), &self.dkt_open) else { return };
+        let Some((file, own)) = self.dkt_selected_file() else { return };
+        let (kind, task) = open.key;
+        let api_path = match (own, &open.submission) {
+            (false, _) => format!("/intezmenyek/tanulok/{}/{task}/fajlok/{}", kind.segment(), file.id),
+            (true, Some(s)) => format!("/intezmenyek/tanulok/{}/beadasok/{}/fajlok/{}", kind.segment(), s.id, file.id),
+            (true, None) => return,
+        };
+        let dir = dirs::download_dir().or_else(dirs::home_dir).unwrap_or_default();
+        let target = unique_path(&dir, &file.name);
+        self.spawn(async move {
+            let res = async {
+                let bytes = c.dkt_download(&api_path).await?;
+                std::fs::write(&target, bytes)?;
+                Ok::<_, anyhow::Error>(format!("Letöltve: {}", target.display()))
+            };
+            Msg::DktDone((kind, task), res.await.map_err(|e| format!("{e:#}")))
+        });
+    }
+}
+
+/// `dir/name`, or `dir/name (n).ext` if that already exists.
+fn unique_path(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let name = std::path::Path::new(name).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s.to_owned(), format!(".{e}")),
+        _ => (name.clone(), String::new()),
+    };
+    (0..)
+        .map(|n| dir.join(if n == 0 { name.clone() } else { format!("{stem} ({n}){ext}") }))
+        .find(|p| !p.exists())
+        .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn download_names_do_not_overwrite_or_escape() {
+        let dir = std::env::temp_dir().join(format!("kreta-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.pdf"), "").unwrap();
+        assert_eq!(super::unique_path(&dir, "a.pdf"), dir.join("a (1).pdf"));
+        assert_eq!(super::unique_path(&dir, "../b"), dir.join("b"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

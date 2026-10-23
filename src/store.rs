@@ -24,6 +24,8 @@ pub struct RawData {
     pub exams: Value,
     pub homework: Value,
     pub notes: Value,
+    pub dkt_homework: Value,
+    pub dkt_classwork: Value,
     /// Keyed by the Monday of the week, `YYYY-MM-DD`.
     pub timetable: BTreeMap<String, Value>,
     pub fetched_at: Option<DateTime<Local>>,

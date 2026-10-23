@@ -10,8 +10,8 @@ use ratatui::widgets::{
 };
 
 use crate::api::browser::Method;
-use crate::api::models::{GradeKind, Justification, Lesson};
-use crate::app::{App, Screen, Tab};
+use crate::api::models::{self, GradeKind, Justification, Lesson};
+use crate::app::{App, DktInput, Screen, Tab};
 use crate::stats;
 
 // ---- palette ---------------------------------------------------------------
@@ -114,11 +114,15 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Tab::Timetable => draw_timetable(f, app, body),
         Tab::Absences => draw_absences(f, app, body),
         Tab::Tasks => draw_tasks(f, app, body),
+        Tab::Dkt => draw_dkt(f, app, body),
         Tab::Stats => draw_stats(f, app, body),
     }
     draw_footer(f, app, footer);
     if app.show_help {
         draw_help(f);
+    }
+    if app.dkt_input.is_some() {
+        draw_dkt_input(f, app);
     }
     if app.confirm_logout {
         let area = centered(f.area(), 44, 5);
@@ -183,7 +187,23 @@ fn draw_tabs(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
-    let hints: &[(&str, &str)] = if app.simulating {
+    let hints: &[(&str, &str)] = if let Some(input) = &app.dkt_input {
+        match input {
+            DktInput::Text(_) => &[("Ctrl+S", "mentés"), ("Enter", "új sor"), ("⌫", "töröl"), ("Esc", "mégse")],
+            DktInput::Path(_) => &[("Enter", "csatolás"), ("Ctrl+U", "mező törlése"), ("Esc", "mégse")],
+            _ => &[("i", "igen"), ("n", "nem")],
+        }
+    } else if app.tab == Tab::Dkt && app.dkt_open.is_some() {
+        &[
+            ("↑↓", "fájl"),
+            ("Enter", "letöltés"),
+            ("e", "válasz"),
+            ("a", "csatolás"),
+            ("x", "fájl törlése"),
+            ("b", "beküldés"),
+            ("Esc", "vissza"),
+        ]
+    } else if app.simulating {
         &[("1-5", "jegy hozzáadása"), ("w", "súly"), ("⌫", "visszavon"), ("c", "törlés"), ("Esc", "kész")]
     } else {
         match app.tab {
@@ -198,10 +218,11 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             Tab::Timetable => {
                 &[("←→↑↓", "mozgás"), ("n/p", "következő/előző hét"), ("t", "ma"), ("r", "frissít"), ("?", "súgó")]
             }
+            Tab::Dkt => &[("↑↓", "feladat"), ("Enter", "megnyitás"), ("r", "frissít"), ("?", "súgó"), ("q", "kilép")],
             Tab::Absences | Tab::Tasks => {
                 &[("↑↓", "görgetés"), ("Tab", "fül"), ("r", "frissít"), ("?", "súgó"), ("q", "kilép")]
             }
-            _ => &[("Tab/1-6", "fül"), ("r", "frissít"), ("?", "súgó"), ("L", "kijelentkezés"), ("q", "kilép")],
+            _ => &[("Tab/1-7", "fül"), ("r", "frissít"), ("?", "súgó"), ("L", "kijelentkezés"), ("q", "kilép")],
         }
     };
     let mut line = key_hints(hints);
@@ -943,6 +964,224 @@ fn draw_tasks(f: &mut Frame, app: &App, area: Rect) {
     );
 }
 
+// ---- DKT -------------------------------------------------------------------
+
+fn dkt_status_color(status: &str) -> Color {
+    let s = status.to_lowercase();
+    if s.contains("nem adta") || s.contains("visszaküld") || s.contains("nincs elfogadva") {
+        RED
+    } else if s.contains("elfogad") || s.contains("értékel") || s.contains("beküld") {
+        GREEN
+    } else if s.contains("folyamat") {
+        YELLOW
+    } else {
+        MUTED
+    }
+}
+
+fn draw_dkt(f: &mut Frame, app: &App, area: Rect) {
+    let [list_area, detail_area] =
+        Layout::horizontal([Constraint::Percentage(56), Constraint::Percentage(44)]).areas(area);
+    let today = Local::now().date_naive();
+    let rows = app.data.dkt.iter().map(|t| {
+        let deadline = t.deadline.map(|d| {
+            let days = (d.date_naive() - today).num_days();
+            let color = if days < 0 {
+                MUTED
+            } else if days <= 1 {
+                RED
+            } else {
+                YELLOW
+            };
+            Cell::from(relative_day(d.date_naive())).fg(color)
+        });
+        Row::new(vec![
+            Cell::from(t.lesson_date.map_or("–".into(), |d| d.format("%m.%d.").to_string())).fg(MUTED),
+            Cell::from(match t.kind {
+                models::DktKind::Homework => "HF",
+                models::DktKind::Classwork => "Órai",
+            })
+            .fg(ACCENT2),
+            Cell::from(t.subject.clone()).bold(),
+            Cell::from(t.title.clone()),
+            deadline.unwrap_or_else(|| Cell::from("")),
+            Cell::from(t.status.clone()).fg(dkt_status_color(&t.status)),
+        ])
+    });
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(6),
+            Constraint::Length(4),
+            Constraint::Min(10),
+            Constraint::Min(10),
+            Constraint::Length(11),
+            Constraint::Length(16),
+        ],
+    )
+    .header(Row::new(["Óra", "", "Tantárgy", "Cím", "Határidő", "Állapot"]).fg(ACCENT).bold())
+    .block(panel("Feladatok"))
+    .row_highlight_style(Style::new().bg(SURFACE))
+    .highlight_symbol("▌");
+    let mut state = TableState::default().with_selected((!app.data.dkt.is_empty()).then_some(app.dkt_idx));
+    f.render_stateful_widget(table, list_area, &mut state);
+
+    let Some(t) = app.dkt_task() else {
+        let empty =
+            Paragraph::new(Line::styled(" Nincs DKT feladat", Style::new().fg(MUTED))).block(panel("Részletek"));
+        f.render_widget(empty, detail_area);
+        return;
+    };
+    let label = |k: &str| Span::styled(format!(" {k:<10}"), Style::new().fg(MUTED));
+    let mut lines = vec![
+        Line::from(vec![Span::styled(format!(" {}", t.title), Style::new().bold())]),
+        Line::from(vec![label("Tantárgy"), Span::raw(format!("{} ({})", t.subject, t.teacher))]),
+    ];
+    if let Some(d) = t.lesson_date {
+        let topic = if t.topic.is_empty() { String::new() } else { format!(" – {}", t.topic) };
+        lines.push(Line::from(vec![label("Óra"), Span::raw(format!("{}{topic}", d.format("%Y.%m.%d.")))]));
+    }
+    if let Some(d) = t.deadline {
+        lines.push(Line::from(vec![
+            label("Határidő"),
+            Span::raw(format!(
+                "{} ({})",
+                d.format(if d.time() == chrono::NaiveTime::MIN { "%Y.%m.%d." } else { "%Y.%m.%d. %H:%M" }),
+                relative_day(d.date_naive())
+            )),
+        ]));
+    }
+    let mut flags = Vec::new();
+    if !t.needs_submission {
+        flags.push("nem kell beadni");
+    }
+    if t.attachments_allowed {
+        flags.push("fájl csatolható");
+    }
+    if !flags.is_empty() {
+        lines.push(Line::from(vec![label(""), Span::styled(flags.join(", "), Style::new().fg(ACCENT2))]));
+    }
+    lines.push(Line::raw(""));
+    lines.extend(t.text.lines().map(|l| Line::raw(format!(" {l}"))));
+
+    let section = |lines: &mut Vec<Line>, title: &str| {
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(format!(" {title}"), Style::new().fg(ACCENT).bold()));
+    };
+    match &app.dkt_open {
+        None => {
+            section(&mut lines, "Beadás");
+            lines.push(Line::from(vec![
+                label("Állapot"),
+                Span::styled(t.status.clone(), Style::new().fg(dkt_status_color(&t.status))),
+            ]));
+            if !t.grade.is_empty() {
+                lines.push(Line::from(vec![label("Értékelés"), Span::styled(t.grade.clone(), Style::new().bold())]));
+            }
+            lines.push(Line::raw(""));
+            lines.push(Line::styled(" Enter: megnyitás (válasz, fájlok, beküldés)", Style::new().fg(MUTED)));
+        }
+        Some(open) => match &open.submission {
+            None => {
+                lines.push(Line::raw(""));
+                lines.push(Line::styled(
+                    format!(" {} betöltés…", SPINNER[app.tick as usize % SPINNER.len()]),
+                    Style::new().fg(ACCENT),
+                ));
+            }
+            Some(sub) => {
+                let file_line = |i: usize, f: &models::DktFile| {
+                    let selected = i == app.dkt_file_idx;
+                    let size = f.size.map_or(String::new(), |b| format!("  {} kB", b.div_ceil(1024)));
+                    let line = Line::from(vec![
+                        Span::styled(if selected { " ▌" } else { "  " }, Style::new().fg(ACCENT)),
+                        Span::raw(f.name.clone()),
+                        Span::styled(size, Style::new().fg(MUTED)),
+                    ]);
+                    if selected { line.bg(SURFACE) } else { line }
+                };
+                if !open.files.is_empty() {
+                    section(&mut lines, "Tanári csatolmányok");
+                    lines.extend(open.files.iter().enumerate().map(|(i, f)| file_line(i, f)));
+                }
+                section(&mut lines, "Beadásom");
+                lines.push(Line::from(vec![
+                    label("Állapot"),
+                    Span::styled(sub.status.clone(), Style::new().fg(dkt_status_color(&sub.status))),
+                ]));
+                if !sub.grade.is_empty() {
+                    lines.push(Line::from(vec![
+                        label("Értékelés"),
+                        Span::styled(sub.grade.clone(), Style::new().bold()),
+                    ]));
+                }
+                if !sub.feedback.is_empty() {
+                    lines.push(Line::from(vec![label("Tanár"), Span::raw(sub.feedback.clone())]));
+                }
+                if sub.text.is_empty() {
+                    lines.push(Line::styled(" (nincs szöveges válasz – e: írás)", Style::new().fg(MUTED)));
+                } else {
+                    lines.extend(sub.text.lines().map(|l| Line::raw(format!(" │ {l}")).fg(ACCENT2)));
+                }
+                let offset = open.files.len();
+                lines.extend(open.own_files.iter().enumerate().map(|(i, f)| file_line(offset + i, f)));
+            }
+        },
+    }
+    let title = if app.dkt_open.is_some() { "Feladat" } else { "Részletek" };
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(panel(title)), detail_area);
+}
+
+fn draw_dkt_input(f: &mut Frame, app: &App) {
+    let Some(input) = &app.dkt_input else { return };
+    let cursor = Span::styled("▏", Style::new().fg(ACCENT));
+    match input {
+        DktInput::Text(text) => {
+            let area = centered(f.area(), 80, 20);
+            f.render_widget(Clear, area);
+            let mut lines: Vec<Line> = text.split('\n').map(|l| Line::raw(l.to_owned())).collect();
+            if let Some(last) = lines.last_mut() {
+                last.spans.push(cursor);
+            }
+            // Keep the end (where typing happens) in view.
+            let inner_h = area.height.saturating_sub(2) as usize;
+            let skip = lines.len().saturating_sub(inner_h);
+            let p = Paragraph::new(lines.into_iter().skip(skip).collect::<Vec<_>>())
+                .wrap(Wrap { trim: false })
+                .block(panel("Válasz · Ctrl+S mentés · Esc mégse").border_style(Style::new().fg(ACCENT)));
+            f.render_widget(p, area);
+        }
+        DktInput::Path(path) => {
+            let area = centered(f.area(), 70, 5);
+            f.render_widget(Clear, area);
+            let lines = vec![
+                Line::styled(" Fájl elérési útja:", Style::new().fg(MUTED)),
+                Line::from(vec![Span::raw(format!(" {path}")), cursor]),
+            ];
+            f.render_widget(Paragraph::new(lines).block(panel("Csatolás").border_style(Style::new().fg(ACCENT))), area);
+        }
+        DktInput::ConfirmSubmit | DktInput::ConfirmDelete(_) => {
+            let (title, question) = match input {
+                DktInput::ConfirmDelete(file) => ("Törlés", format!("Törlöd: {}?", truncate(&file.name, 40))),
+                _ => ("Beküldés", "Beküldöd a megoldást a tanárnak?".to_owned()),
+            };
+            let area = centered(f.area(), 56, 5);
+            f.render_widget(Clear, area);
+            let text = vec![
+                Line::raw(""),
+                Line::from(vec![
+                    Span::raw(format!("{question} ")),
+                    Span::styled("i", Style::new().fg(GREEN).bold()),
+                    Span::raw(" / "),
+                    Span::styled("n", Style::new().fg(RED).bold()),
+                ])
+                .centered(),
+            ];
+            f.render_widget(Paragraph::new(text).block(panel(title).border_style(Style::new().fg(YELLOW))), area);
+        }
+    }
+}
+
 // ---- stats -----------------------------------------------------------------
 
 fn draw_stats(f: &mut Frame, app: &App, area: Rect) {
@@ -1100,11 +1339,11 @@ fn draw_stats(f: &mut Frame, app: &App, area: Rect) {
 // ---- overlays --------------------------------------------------------------
 
 fn draw_help(f: &mut Frame) {
-    let area = centered(f.area(), 62, 22);
+    let area = centered(f.area(), 62, 30);
     f.render_widget(Clear, area);
     let rows: &[(&str, &str)] = &[
         ("Tab / Shift+Tab", "fülek között"),
-        ("1 – 6", "fül kiválasztása"),
+        ("1 – 7", "fül kiválasztása"),
         ("r", "adatok frissítése"),
         ("q / Ctrl+C", "kilépés"),
         ("L", "kijelentkezés"),
@@ -1118,6 +1357,13 @@ fn draw_help(f: &mut Frame) {
         ("←→↑↓ / hjkl", "óra kiválasztása"),
         ("n / p", "következő / előző hét"),
         ("t", "vissza a mai naphoz"),
+        ("", ""),
+        ("DKT", ""),
+        ("Enter", "feladat megnyitása / fájl letöltése"),
+        ("e", "válasz szerkesztése (Ctrl+S ment)"),
+        ("a / x", "fájl csatolása / saját fájl törlése"),
+        ("b", "beküldés a tanárnak"),
+        ("Esc", "vissza a listához"),
     ];
     let lines: Vec<Line> = rows
         .iter()
@@ -1351,6 +1597,54 @@ mod tests {
         }
         app.show_help = true;
         term.draw(|f| draw(f, &mut app)).unwrap();
+    }
+
+    fn screen_text(term: &Terminal<TestBackend>) -> String {
+        let buf = term.backend().buffer();
+        let text: Vec<String> =
+            (0..buf.area.height).map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()).collect();
+        text.join("\n")
+    }
+
+    #[test]
+    fn renders_opened_dkt_task_and_inputs() {
+        use crate::api::models::{DktFile, DktSubmission};
+        use crate::app::DktDetail;
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(tx, true);
+        app.tab = Tab::Dkt;
+        let t = &app.data.dkt[0];
+        let file = |id, name: &str| DktFile { id, name: name.into(), size: Some(2048) };
+        app.dkt_open = Some(DktDetail {
+            key: (t.kind, t.id),
+            submission: Some(DktSubmission {
+                id: 9,
+                text: "Első sor\nMásodik".into(),
+                status: "Folyamatban".into(),
+                ..Default::default()
+            }),
+            files: vec![file(1, "feladatlap.pdf")],
+            own_files: vec![file(2, "megoldas.jpg")],
+        });
+        app.dkt_file_idx = 1;
+        assert!(app.dkt_selected_file().is_some_and(|(f, own)| own && f.name == "megoldas.jpg"));
+
+        let mut term = Terminal::new(TestBackend::new(130, 40)).unwrap();
+        let cases = [
+            (None, "megoldas.jpg"),
+            (Some(DktInput::Text("Válasz\nkét sor".into())), "két sor"),
+            (Some(DktInput::ConfirmSubmit), "Beküldöd"),
+        ];
+        for (input, expected) in cases {
+            app.dkt_input = input;
+            term.draw(|f| draw(f, &mut app)).unwrap();
+            let text = screen_text(&term);
+            if std::env::var("SHOW").is_ok() {
+                println!("{text}");
+            }
+            assert!(text.contains(expected) && text.contains("Matematika"), "missing {expected}");
+        }
     }
 
     #[test]

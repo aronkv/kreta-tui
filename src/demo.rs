@@ -167,6 +167,16 @@ pub fn data() -> RawData {
         { "Cim": "Szülői értekezlet", "Datum": iso(today - Days::new(4), 0, 0), "Tartalom": "Október 15-én 17:00-kor szülői értekezlet a 204-es teremben.", "KeszitoTanarNeve": "Kiss Márta" },
     ]);
 
+    // DKT timestamps are naive local time.
+    let local = |d: chrono::NaiveDate| d.format("%Y-%m-%dT00:00:00").to_string();
+    let dkt_homework = json!([
+        { "id": 1, "tantargyNev": "Matematika", "alkalmazottNev": "Kovács Éva", "cim": "Matematika (házi feladat)", "oraTema": "Másodfokú egyenletek", "szoveg": "<p>Tankönyv 118. oldal: 1., 2/b, 4.</p><p>A megoldást fényképen is feltöltheted.</p>", "oraDatum": local(today - Days::new(1)), "beadasHatarido": local(today + Days::new(3)), "tanuloBeadasStatuszNev": "Megnyitotta", "beadandoTipusId": 1, "csatolasEngedelyezesTipusId": 1 },
+        { "id": 2, "tantargyNev": "Magyar nyelv", "alkalmazottNev": "Nagy Péter", "cim": "Magyar nyelv (házi feladat)", "oraTema": "Komplex elemzés", "szoveg": "Fogalmazás: Egy nap az iskolában (1 oldal)", "oraDatum": local(today - Days::new(9)), "beadasHatarido": local(today - Days::new(2)), "tanuloBeadasStatuszNev": "Értékelve", "tanuloErtekelesOsztalyzatNev": "Jeles(5)", "beadandoTipusId": 1, "csatolasEngedelyezesTipusId": 0 },
+    ]);
+    let dkt_classwork = json!([
+        { "id": 3, "tantargyNev": "Történelem", "alkalmazottNev": "Szabó Gábor", "cim": "Vázlat", "oraTema": "A dualizmus kora", "szoveg": "<p>Készíts vázlatot a csatolt anyagból!</p>", "oraDatum": local(today - Days::new(5)), "tanuloBeadasStatuszNev": "Nem nyitotta meg", "beadandoTipusId": 1, "csatolasEngedelyezesTipusId": 1 },
+    ]);
+
     let this_week = monday_of(today);
     let mut timetable = std::collections::BTreeMap::new();
     for w in [this_week, this_week + Days::new(7), this_week - Days::new(7)] {
@@ -180,6 +190,8 @@ pub fn data() -> RawData {
         exams: Value::Array(exams),
         homework,
         notes,
+        dkt_homework,
+        dkt_classwork,
         timetable,
         fetched_at: Some(Local::now()),
     }

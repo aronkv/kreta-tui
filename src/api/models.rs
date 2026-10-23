@@ -248,7 +248,12 @@ pub fn lessons(v: &Value) -> Vec<Lesson> {
 }
 
 fn strip_html(s: &str) -> String {
-    let with_breaks = s.replace("<br>", "\n").replace("<br/>", "\n").replace("<br />", "\n").replace("</p>", "\n");
+    let with_breaks = s
+        .replace("<p><br></p>", "\n")
+        .replace("<br>", "\n")
+        .replace("<br/>", "\n")
+        .replace("<br />", "\n")
+        .replace("</p>", "\n");
     let mut out = String::with_capacity(with_breaks.len());
     let mut in_tag = false;
     for c in with_breaks.chars() {
@@ -259,5 +264,154 @@ fn strip_html(s: &str) -> String {
             _ => {}
         }
     }
-    out.replace("&nbsp;", " ").replace("&amp;", "&").replace("&quot;", "\"").trim().to_owned()
+    out.replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&amp;", "&")
+        .trim()
+        .to_owned()
+}
+
+/// Plain text to the `<p>`-per-line HTML the DKT web editor (Quill) produces.
+/// Empty text becomes Quill's empty document: the API ignores `""` and rejects `null`.
+pub fn to_html(text: &str) -> String {
+    if text.is_empty() {
+        return "<p><br></p>".into();
+    }
+    text.lines()
+        .map(|l| {
+            let l = l.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+            if l.is_empty() { "<p><br></p>".to_owned() } else { format!("<p>{l}</p>") }
+        })
+        .collect()
+}
+
+// ---- DKT (Digitális Kollaborációs Tér) ---------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DktKind {
+    Homework,
+    Classwork,
+}
+
+impl DktKind {
+    /// Path segment in the DKT API.
+    pub fn segment(self) -> &'static str {
+        match self {
+            DktKind::Homework => "hazifeladatok",
+            DktKind::Classwork => "oraifeladatok",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DktTask {
+    pub kind: DktKind,
+    pub id: i64,
+    pub subject: String,
+    pub teacher: String,
+    pub title: String,
+    pub topic: String,
+    pub text: String,
+    pub lesson_date: Option<DateTime<Local>>,
+    pub deadline: Option<DateTime<Local>>,
+    pub status: String,
+    pub grade: String,
+    pub needs_submission: bool,
+    pub attachments_allowed: bool,
+}
+
+/// Evaluation fields share a prefix (`tanuloErtekeles…` on tasks, `ertekeles…` on submissions).
+fn evaluation(v: &Value, prefix: &str) -> String {
+    ["OsztalyzatNev", "Szazalek", "Szoveg"]
+        .iter()
+        .map(|k| v.str_at(&format!("{prefix}{k}")))
+        .find(|s| !s.is_empty())
+        .unwrap_or_default()
+}
+
+/// DKT timestamps are naive local time (the student API's are UTC).
+fn local_date(v: &Value, key: &str) -> Option<DateTime<Local>> {
+    let s = v.get(key)?.as_str()?;
+    chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f").ok()?.and_local_timezone(Local).earliest()
+}
+
+/// Homework and classwork lists, newest lesson first.
+pub fn dkt_tasks(homework: &Value, classwork: &Value) -> Vec<DktTask> {
+    let parse = |kind: DktKind, v: &Value| DktTask {
+        kind,
+        id: v.get("id").and_then(Value::as_i64).unwrap_or_default(),
+        subject: v.str_at("tantargyNev"),
+        teacher: v.str_at("alkalmazottNev"),
+        title: v.str_at("cim"),
+        topic: v.str_at("oraTema"),
+        text: strip_html(&v.str_at("szoveg")),
+        lesson_date: local_date(v, "oraDatum"),
+        deadline: local_date(v, "beadasHatarido"),
+        status: v.str_at("tanuloBeadasStatuszNev"),
+        grade: evaluation(v, "tanuloErtekeles"),
+        needs_submission: v.get("beadandoTipusId").and_then(Value::as_i64) == Some(1),
+        attachments_allowed: v.get("csatolasEngedelyezesTipusId").and_then(Value::as_i64) == Some(1),
+    };
+    let mut out: Vec<DktTask> = list(homework)
+        .iter()
+        .map(|v| parse(DktKind::Homework, v))
+        .chain(list(classwork).iter().map(|v| parse(DktKind::Classwork, v)))
+        .collect();
+    out.sort_by_key(|t| std::cmp::Reverse(t.lesson_date));
+    out
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DktSubmission {
+    pub id: i64,
+    pub text: String,
+    pub status: String,
+    pub feedback: String,
+    pub grade: String,
+}
+
+impl DktSubmission {
+    pub fn from_json(v: &Value) -> Self {
+        Self {
+            id: v.get("id").and_then(Value::as_i64).unwrap_or_default(),
+            text: strip_html(&v.str_at("szoveg")),
+            status: v.str_at("statuszNev"),
+            feedback: strip_html(&v.str_at("visszacsatolasMegjegyzes")),
+            grade: evaluation(v, "ertekeles"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DktFile {
+    pub id: i64,
+    pub name: String,
+    pub size: Option<u64>,
+}
+
+pub fn dkt_files(v: &Value) -> Vec<DktFile> {
+    list(v)
+        .iter()
+        .map(|f| DktFile {
+            id: f.get("id").and_then(Value::as_i64).unwrap_or_default(),
+            name: format!("{}{}", f.str_at("fajlNev"), f.str_at("kiterjesztes")),
+            size: f.get("fajlMeretByte").and_then(Value::as_u64),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn answer_html_round_trips() {
+        let text = "a < b & c\n\nvége";
+        let html = to_html(text);
+        assert_eq!(html, "<p>a &lt; b &amp; c</p><p><br></p><p>vége</p>");
+        assert_eq!(strip_html(&html), text);
+        assert_eq!(strip_html(&to_html("")), "");
+    }
 }

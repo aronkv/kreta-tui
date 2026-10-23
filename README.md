@@ -15,6 +15,8 @@ The interface is in Hungarian, like the system it talks to.
 - **Órarend (timetable)**: weekly grid with substitutions, cancelled lessons, test and homework markers, and week navigation
 - **Hiányzások (absences)**: justified / pending / unjustified breakdown, lateness totals, per-subject chart
 - **Teendők (to-do)**: announced tests, homework, teacher notes
+- **DKT (Digital Collaboration Space)**: homework and classwork from DKT with their status and evaluation
+  - Open a task to download the teacher's files, write an answer, attach files and submit it
 - **Statisztika (statistics)**: average timeline, grade distribution, subject ranking, fun facts
 
 On startup it renders instantly from a local cache, then refreshes in the background.
