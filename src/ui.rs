@@ -540,7 +540,7 @@ fn draw_grades(f: &mut Frame, app: &App, area: Rect) {
             if let (Some(n1), Some(n2)) = (n1, n2) {
                 lines.push(Line::from(vec![
                     Span::raw(" "),
-                    Span::styled(format!("{}-eshez ({target:.2}): ", r + 1), Style::new().fg(MUTED)),
+                    Span::styled(format!("{}-{} ({target:.2}): ", r + 1, grade_suffix(r + 1, "hoz")), Style::new().fg(MUTED)),
                     Span::styled(format!("{n1}× ötös"), Style::new().fg(GREEN).bold()),
                     Span::styled(format!("  vagy  {n2}× ötös dupla súllyal"), Style::new().fg(MUTED)),
                 ]));
@@ -553,7 +553,7 @@ fn draw_grades(f: &mut Frame, app: &App, area: Rect) {
                     Span::raw(" "),
                     Span::styled("Tartalék: ", Style::new().fg(MUTED)),
                     Span::styled(format!("{n}× egyes"), Style::new().fg(if n == 0 { RED } else { YELLOW }).bold()),
-                    Span::styled(format!(" fér bele, mielőtt {}-esre romlik", r - 1), Style::new().fg(MUTED)),
+                    Span::styled(format!(" fér bele, mielőtt {}-{} romlik", r - 1, grade_suffix(r - 1, "ra")), Style::new().fg(MUTED)),
                 ]));
             }
         }
@@ -1674,5 +1674,17 @@ mod tests {
             println!("{text}");
         }
         assert!(text.contains("Fazekas Iskola 7") && text.contains("8 találat"));
+    }
+}
+
+/// Hungarian suffix for a grade digit, e.g. 3 + "ra" → "asra", 5 + "hoz" → "öshöz".
+fn grade_suffix(grade: u8, case: &str) -> &'static str {
+    match (grade, case) {
+        (3, "ra") => "asra",
+        (3, _) => "ashoz",
+        (5, "ra") => "ösre",
+        (5, _) => "öshöz",
+        (_, "ra") => "esre",
+        _ => "eshez",
     }
 }
