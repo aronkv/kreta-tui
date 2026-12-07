@@ -413,7 +413,9 @@ fn draw_overview(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Paragraph::new(hw_p).block(panel("Házi feladatok")), hw_area);
 }
 
-fn lesson_line(l: &Lesson, now: chrono::DateTime<Local>) -> Line<'static> {
+/// Two lines for a lesson on the overview: time, subject and room, then teacher,
+/// topic and markers. The running lesson is highlighted with its remaining time.
+fn lesson_block(l: &Lesson, now: chrono::DateTime<Local>, is_next: bool, width: u16) -> Vec<Line<'static>> {
     let current = l.start <= now && now < l.end;
     let past = l.end <= now;
     let mut subject_style = Style::new().bold();
@@ -424,29 +426,74 @@ fn lesson_line(l: &Lesson, now: chrono::DateTime<Local>) -> Line<'static> {
     } else if past {
         subject_style = subject_style.fg(MUTED);
     }
-    let mut spans = vec![
-        Span::styled(if current { " ▶ " } else { "   " }, Style::new().fg(ACCENT).bold()),
-        Span::styled(format!("{} ", l.start.format("%H:%M")), Style::new().fg(MUTED)),
-        Span::styled(l.index.map_or("  ".into(), |i| format!("{i}.")), Style::new().fg(ACCENT2)),
-        Span::raw(" "),
-        Span::styled(l.subject.clone(), subject_style),
-        Span::styled(format!("  {}", l.room), Style::new().fg(MUTED)),
+    let dim = if past { MUTED } else { Color::Reset };
+
+    let head = format!(
+        " {} {:>3} {}–{}   ",
+        if current { "▶" } else { " " },
+        l.index.map_or(String::new(), |i| format!("{i}.")),
+        l.start.format("%H:%M"),
+        l.end.format("%H:%M"),
+    );
+    // Everything after the subject starts at this column on both lines.
+    let indent = head.chars().count();
+    let tag = if l.cancelled {
+        Some(("elmarad", RED))
+    } else if current {
+        Some(("most", ACCENT))
+    } else if is_next {
+        Some(("következő", ACCENT2))
+    } else {
+        None
+    };
+    let room = if l.room.is_empty() { String::new() } else { format!("{} terem ", l.room) };
+    let tag_w = tag.map_or(0, |(t, _)| t.chars().count() + 4);
+    let subject = truncate(&l.subject, (width as usize).saturating_sub(indent + room.chars().count() + tag_w + 2));
+    let used = indent + subject.chars().count() + tag_w + room.chars().count();
+    let mut first = vec![
+        Span::styled(head, Style::new().fg(if current { ACCENT } else { MUTED }).bold()),
+        Span::styled(subject, subject_style),
     ];
-    if let Some(s) = &l.substitute {
-        spans.push(Span::styled(format!("  helyettes: {s}"), Style::new().fg(YELLOW)));
+    if let Some((t, c)) = tag {
+        first.push(Span::raw("  "));
+        first.push(Span::styled(format!(" {t} "), Style::new().fg(Color::Black).bg(c).bold()));
+    }
+    first.push(Span::raw(" ".repeat((width as usize).saturating_sub(used))));
+    first.push(Span::styled(room, Style::new().fg(dim)));
+
+    let mut second = vec![Span::raw(" ".repeat(indent))];
+    match &l.substitute {
+        Some(s) => second.push(Span::styled(format!("helyettes: {s}"), Style::new().fg(YELLOW))),
+        None => second.push(Span::styled(l.teacher.clone(), Style::new().fg(MUTED))),
+    }
+    if !l.topic.is_empty() {
+        second.push(Span::styled(format!(" · {}", l.topic), Style::new().fg(MUTED)));
+    }
+    if current {
+        let left = (l.end - now).num_minutes() + 1;
+        second.push(Span::styled(format!(" · még {left} perc"), Style::new().fg(ACCENT)));
     }
     if l.has_exam {
-        spans.push(Span::styled("  ● dolgozat", Style::new().fg(RED)));
+        second.push(Span::styled("  ● dolgozat", Style::new().fg(RED)));
     }
     if l.has_homework {
-        spans.push(Span::styled("  ✎", Style::new().fg(TEAL)));
+        second.push(Span::styled("  ✎ házi", Style::new().fg(TEAL)));
     }
-    let line = Line::from(spans);
-    if current { line.bg(SURFACE) } else { line }
+
+    let mut lines = vec![Line::from(first), Line::from(second)];
+    if current {
+        for l in &mut lines {
+            let pad = (width as usize).saturating_sub(l.width());
+            l.spans.push(Span::raw(" ".repeat(pad)));
+            *l = std::mem::take(l).bg(SURFACE);
+        }
+    }
+    lines
 }
 
 fn draw_day_lessons(f: &mut Frame, app: &App, area: Rect) {
     let now = Local::now();
+    let width = area.width.saturating_sub(2);
     let (title, lines) = match app.data.next_school_day() {
         Some((day, lessons)) => {
             let title = match (day - now.date_naive()).num_days() {
@@ -454,7 +501,17 @@ fn draw_day_lessons(f: &mut Frame, app: &App, area: Rect) {
                 1 => "Holnapi órák".to_owned(),
                 _ => format!("{} órái", DAYS[day.weekday().num_days_from_monday() as usize]),
             };
-            (title, lessons.into_iter().map(|l| lesson_line(l, now)).collect())
+            let next = lessons.iter().position(|l| l.start > now && !l.cancelled);
+            // A blank line between lessons when the panel has room for it.
+            let spaced = lessons.len() * 3 <= area.height.saturating_sub(2) as usize;
+            let mut lines = Vec::new();
+            for (i, l) in lessons.iter().enumerate() {
+                if i > 0 && spaced {
+                    lines.push(Line::raw(""));
+                }
+                lines.extend(lesson_block(l, now, next == Some(i), width));
+            }
+            (title, lines)
         }
         None => {
             ("Órák".to_owned(), vec![Line::styled(" Nincs betöltött óra a következő napokra", Style::new().fg(MUTED))])

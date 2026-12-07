@@ -176,17 +176,18 @@ impl Data {
         }
     }
 
-    /// Lessons on the first day from today onward that has any (within loaded weeks).
+    /// Lessons on the first day from today onward that still has a lesson to come
+    /// (within loaded weeks): once today's last lesson ends, this is the next school day.
     pub fn next_school_day(&self) -> Option<(NaiveDate, Vec<&Lesson>)> {
-        let today = Local::now().date_naive();
+        let now = Local::now();
         let mut by_day: BTreeMap<NaiveDate, Vec<&Lesson>> = BTreeMap::new();
         for l in self.weeks.values().flatten() {
             let d = l.start.date_naive();
-            if d >= today {
+            if d >= now.date_naive() {
                 by_day.entry(d).or_default().push(l);
             }
         }
-        by_day.into_iter().next()
+        by_day.into_iter().find(|(_, lessons)| lessons.iter().any(|l| l.end > now))
     }
 }
 
