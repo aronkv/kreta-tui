@@ -66,6 +66,39 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
+/// Word-wraps `text` to `width` columns, every line prefixed with `indent` spaces,
+/// so wrapped lines keep their indentation. Words longer than a line are split.
+fn wrap_indented(text: &str, indent: usize, width: u16) -> Vec<String> {
+    let max = (width as usize).saturating_sub(indent).max(10);
+    let pad = " ".repeat(indent);
+    let mut out = Vec::new();
+    for para in text.lines().map(|l| l.replace('\t', " ")).filter(|l| !l.trim().is_empty()) {
+        let mut line = String::new();
+        let mut len = 0;
+        for word in para.split_whitespace() {
+            let mut chars: Vec<char> = word.chars().collect();
+            if len > 0 && len + 1 + chars.len() > max {
+                out.push(format!("{pad}{line}"));
+                line.clear();
+                len = 0;
+            }
+            while chars.len() > max {
+                let rest = chars.split_off(max);
+                out.push(format!("{pad}{}", chars.iter().collect::<String>()));
+                chars = rest;
+            }
+            if len > 0 {
+                line.push(' ');
+                len += 1;
+            }
+            line.extend(&chars);
+            len += chars.len();
+        }
+        out.push(format!("{pad}{line}"));
+    }
+    out
+}
+
 fn grade_badge(value: &str, v: u8) -> Span<'static> {
     Span::styled(format!(" {value} "), Style::new().fg(Color::Black).bg(grade_color(v)).bold())
 }
@@ -878,12 +911,16 @@ fn draw_tasks(f: &mut Frame, app: &App, area: Rect) {
     let d = &app.data;
     let today = Local::now().date_naive();
     let mut lines: Vec<Line> = Vec::new();
+    // Inside the panel borders.
+    let width = area.width.saturating_sub(2);
     let section = |lines: &mut Vec<Line>, title: &str| {
         if !lines.is_empty() {
             lines.push(Line::raw(""));
         }
-        lines
-            .push(Line::styled(format!(" {title}"), Style::new().fg(ACCENT).bold().add_modifier(Modifier::UNDERLINED)));
+        lines.push(Line::from(vec![
+            Span::raw(" "),
+            Span::styled(title.to_owned(), Style::new().fg(ACCENT).bold().add_modifier(Modifier::UNDERLINED)),
+        ]));
     };
 
     section(&mut lines, "Bejelentett számonkérések");
@@ -915,9 +952,7 @@ fn draw_tasks(f: &mut Frame, app: &App, area: Rect) {
                 Style::new().fg(MUTED),
             ),
         ]));
-        if !e.topic.is_empty() {
-            lines.push(Line::styled(format!("               {}", e.topic), Style::new().fg(Color::Reset)));
-        }
+        lines.extend(wrap_indented(&e.topic, 15, width).into_iter().map(Line::raw));
     }
 
     section(&mut lines, "Házi feladatok");
@@ -935,12 +970,8 @@ fn draw_tasks(f: &mut Frame, app: &App, area: Rect) {
             Span::styled(format!("{} ", h.subject), Style::new().bold()),
             Span::styled(format!("({})", h.teacher), Style::new().fg(MUTED)),
         ]));
-        for l in h.text.lines().filter(|l| !l.trim().is_empty()) {
-            lines.push(Line::styled(
-                format!("               {}", l.trim()),
-                Style::new().fg(if overdue { MUTED } else { Color::Reset }),
-            ));
-        }
+        let style = Style::new().fg(if overdue { MUTED } else { Color::Reset });
+        lines.extend(wrap_indented(&h.text, 15, width).into_iter().map(|l| Line::styled(l, style)));
     }
 
     section(&mut lines, "Feljegyzések");
@@ -953,9 +984,7 @@ fn draw_tasks(f: &mut Frame, app: &App, area: Rect) {
             Span::styled(format!("{} ", n.title), Style::new().bold()),
             Span::styled(format!("({})", n.teacher), Style::new().fg(MUTED)),
         ]));
-        for l in n.content.lines().filter(|l| !l.trim().is_empty()) {
-            lines.push(Line::raw(format!("               {}", l.trim())));
-        }
+        lines.extend(wrap_indented(&n.content, 15, width).into_iter().map(Line::raw));
     }
 
     f.render_widget(
@@ -1575,6 +1604,15 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     use super::*;
+
+    #[test]
+    fn wrap_keeps_indent() {
+        let out = wrap_indented("aaa bbb ccc\n\n\tddd https://example.com/very/long/url", 4, 20);
+        assert_eq!(out[0], "    aaa bbb ccc");
+        assert_eq!(out[1], "    ddd");
+        assert!(out.iter().all(|l| l.starts_with("    ") && l.chars().count() <= 20));
+        assert_eq!(out[2..].concat().replace(' ', ""), "https://example.com/very/long/url");
+    }
 
     /// Renders every tab with demo data; run with `--nocapture` to eyeball the output.
     #[test]
