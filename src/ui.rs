@@ -846,15 +846,17 @@ fn draw_absences(f: &mut Frame, app: &App, area: Rect) {
             Cell::from(a.justification_type.clone()).fg(MUTED),
         ])
     });
+    // Subjects get what they need, the justification type the rest.
+    let subject_w = d.absences.iter().map(|a| a.subject.chars().count()).max().unwrap_or(0).max(8) as u16;
     let table = Table::new(
         rows,
         [
             Constraint::Length(6),
             Constraint::Length(3),
-            Constraint::Min(12),
+            Constraint::Length(subject_w),
             Constraint::Length(10),
             Constraint::Length(11),
-            Constraint::Length(16),
+            Constraint::Fill(1),
         ],
     )
     .header(Row::new(["Dátum", "Óra", "Tantárgy", "Típus", "Állapot", "Igazolás"]).fg(ACCENT).bold())
@@ -905,7 +907,7 @@ fn draw_absences(f: &mut Frame, app: &App, area: Rect) {
         .take(max_bars)
         .map(|(s, n)| {
             Bar::default()
-                .label(Line::from(truncate(s, 14)))
+                .label(Line::from(truncate(s, 20)))
                 .value(*n)
                 .style(Style::new().fg(ORANGE))
                 .value_style(Style::new().fg(Color::Black).bg(ORANGE))
