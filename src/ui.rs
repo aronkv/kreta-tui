@@ -67,34 +67,38 @@ fn truncate(s: &str, max: usize) -> String {
 }
 
 /// Word-wraps `text` to `width` columns, every line prefixed with `indent` spaces,
-/// so wrapped lines keep their indentation. Words longer than a line are split.
-fn wrap_indented(text: &str, indent: usize, width: u16) -> Vec<String> {
+/// so wrapped lines keep their indentation. Words longer than a line are split;
+/// links are highlighted.
+fn wrap_indented(text: &str, indent: usize, width: u16, style: Style) -> Vec<Line<'static>> {
     let max = (width as usize).saturating_sub(indent).max(10);
-    let pad = " ".repeat(indent);
+    let link = Style::new().fg(ACCENT2).add_modifier(Modifier::UNDERLINED);
     let mut out = Vec::new();
     for para in text.lines().map(|l| l.replace('\t', " ")).filter(|l| !l.trim().is_empty()) {
-        let mut line = String::new();
+        let mut line: Vec<Span<'static>> = vec![Span::raw(" ".repeat(indent))];
         let mut len = 0;
         for word in para.split_whitespace() {
+            let st = if word.starts_with("http://") || word.starts_with("https://") { link } else { style };
             let mut chars: Vec<char> = word.chars().collect();
             if len > 0 && len + 1 + chars.len() > max {
-                out.push(format!("{pad}{line}"));
-                line.clear();
+                out.push(Line::from(std::mem::replace(&mut line, vec![Span::raw(" ".repeat(indent))])));
                 len = 0;
             }
             while chars.len() > max {
                 let rest = chars.split_off(max);
-                out.push(format!("{pad}{}", chars.iter().collect::<String>()));
+                out.push(Line::from(vec![
+                    Span::raw(" ".repeat(indent)),
+                    Span::styled(chars.iter().collect::<String>(), st),
+                ]));
                 chars = rest;
             }
             if len > 0 {
-                line.push(' ');
+                line.push(Span::styled(" ", style));
                 len += 1;
             }
-            line.extend(&chars);
             len += chars.len();
+            line.push(Span::styled(chars.into_iter().collect::<String>(), st));
         }
-        out.push(format!("{pad}{line}"));
+        out.push(Line::from(line));
     }
     out
 }
@@ -252,9 +256,11 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                 &[("←→↑↓", "mozgás"), ("n/p", "következő/előző hét"), ("t", "ma"), ("r", "frissít"), ("?", "súgó")]
             }
             Tab::Dkt => &[("↑↓", "feladat"), ("Enter", "megnyitás"), ("r", "frissít"), ("?", "súgó"), ("q", "kilép")],
-            Tab::Absences | Tab::Tasks => {
-                &[("↑↓", "görgetés"), ("Tab", "fül"), ("r", "frissít"), ("?", "súgó"), ("q", "kilép")]
+            Tab::Absences => &[("↑↓", "görgetés"), ("Tab", "fül"), ("r", "frissít"), ("?", "súgó"), ("q", "kilép")],
+            Tab::Tasks if app.tasks_expanded => {
+                &[("↑↓", "görgetés"), ("e", "összecsuk"), ("r", "frissít"), ("?", "súgó"), ("q", "kilép")]
             }
+            Tab::Tasks => &[("↑↓", "görgetés"), ("e", "kinyit"), ("r", "frissít"), ("?", "súgó"), ("q", "kilép")],
             _ => &[("Tab/1-7", "fül"), ("r", "frissít"), ("?", "súgó"), ("L", "kijelentkezés"), ("q", "kilép")],
         }
     };
@@ -573,7 +579,10 @@ fn draw_grades(f: &mut Frame, app: &App, area: Rect) {
             if let (Some(n1), Some(n2)) = (n1, n2) {
                 lines.push(Line::from(vec![
                     Span::raw(" "),
-                    Span::styled(format!("{}-{} ({target:.2}): ", r + 1, grade_suffix(r + 1, "hoz")), Style::new().fg(MUTED)),
+                    Span::styled(
+                        format!("{}-{} ({target:.2}): ", r + 1, grade_suffix(r + 1, "hoz")),
+                        Style::new().fg(MUTED),
+                    ),
                     Span::styled(format!("{n1}× ötös"), Style::new().fg(GREEN).bold()),
                     Span::styled(format!("  vagy  {n2}× ötös dupla súllyal"), Style::new().fg(MUTED)),
                 ]));
@@ -586,7 +595,10 @@ fn draw_grades(f: &mut Frame, app: &App, area: Rect) {
                     Span::raw(" "),
                     Span::styled("Tartalék: ", Style::new().fg(MUTED)),
                     Span::styled(format!("{n}× egyes"), Style::new().fg(if n == 0 { RED } else { YELLOW }).bold()),
-                    Span::styled(format!(" fér bele, mielőtt {}-{} romlik", r - 1, grade_suffix(r - 1, "ra")), Style::new().fg(MUTED)),
+                    Span::styled(
+                        format!(" fér bele, mielőtt {}-{} romlik", r - 1, grade_suffix(r - 1, "ra")),
+                        Style::new().fg(MUTED),
+                    ),
                 ]));
             }
         }
@@ -907,6 +919,9 @@ fn draw_absences(f: &mut Frame, app: &App, area: Rect) {
 
 // ---- tasks -----------------------------------------------------------------
 
+/// Lines of a note shown while the Tasks tab is collapsed.
+const NOTE_PREVIEW_LINES: usize = 4;
+
 fn draw_tasks(f: &mut Frame, app: &App, area: Rect) {
     let d = &app.data;
     let today = Local::now().date_naive();
@@ -952,7 +967,7 @@ fn draw_tasks(f: &mut Frame, app: &App, area: Rect) {
                 Style::new().fg(MUTED),
             ),
         ]));
-        lines.extend(wrap_indented(&e.topic, 15, width).into_iter().map(Line::raw));
+        lines.extend(wrap_indented(&e.topic, 15, width, Style::new()));
     }
 
     section(&mut lines, "Házi feladatok");
@@ -960,7 +975,10 @@ fn draw_tasks(f: &mut Frame, app: &App, area: Rect) {
         lines.push(Line::styled("   nincs", Style::new().fg(MUTED)));
     }
     let (upcoming_hw, past_hw): (Vec<_>, Vec<_>) = d.homework.iter().partition(|h| h.deadline.date_naive() >= today);
-    for h in upcoming_hw.into_iter().chain(past_hw.into_iter().rev()) {
+    for (i, h) in upcoming_hw.into_iter().chain(past_hw.into_iter().rev()).enumerate() {
+        if i > 0 {
+            lines.push(Line::raw(""));
+        }
         let overdue = h.deadline.date_naive() < today;
         lines.push(Line::from(vec![
             Span::styled(
@@ -970,21 +988,32 @@ fn draw_tasks(f: &mut Frame, app: &App, area: Rect) {
             Span::styled(format!("{} ", h.subject), Style::new().bold()),
             Span::styled(format!("({})", h.teacher), Style::new().fg(MUTED)),
         ]));
-        let style = Style::new().fg(if overdue { MUTED } else { Color::Reset });
-        lines.extend(wrap_indented(&h.text, 15, width).into_iter().map(|l| Line::styled(l, style)));
+        lines.extend(wrap_indented(&h.text, 15, width, Style::new().fg(if overdue { MUTED } else { Color::Reset })));
     }
 
     section(&mut lines, "Feljegyzések");
     if d.notes.is_empty() {
         lines.push(Line::styled("   nincs", Style::new().fg(MUTED)));
     }
-    for n in &d.notes {
+    for (i, n) in d.notes.iter().enumerate() {
+        if i > 0 {
+            lines.push(Line::raw(""));
+        }
         lines.push(Line::from(vec![
             Span::styled(format!("   {} ", n.date.format("%Y.%m.%d.")), Style::new().fg(MUTED)),
             Span::styled(format!("{} ", n.title), Style::new().bold()),
             Span::styled(format!("({})", n.teacher), Style::new().fg(MUTED)),
         ]));
-        lines.extend(wrap_indented(&n.content, 15, width).into_iter().map(Line::raw));
+        let mut body = wrap_indented(&n.content, 15, width, Style::new());
+        if !app.tasks_expanded && body.len() > NOTE_PREVIEW_LINES + 1 {
+            let hidden = body.len() - NOTE_PREVIEW_LINES;
+            body.truncate(NOTE_PREVIEW_LINES);
+            body.push(Line::styled(
+                format!("               … még {hidden} sor (e: kinyit)"),
+                Style::new().fg(MUTED).italic(),
+            ));
+        }
+        lines.extend(body);
     }
 
     f.render_widget(
@@ -1387,6 +1416,10 @@ fn draw_help(f: &mut Frame) {
         ("n / p", "következő / előző hét"),
         ("t", "vissza a mai naphoz"),
         ("", ""),
+        ("Teendők", ""),
+        ("↑↓ / j k", "görgetés"),
+        ("e", "hosszú feljegyzések kinyitása / összecsukása"),
+        ("", ""),
         ("DKT", ""),
         ("Enter", "feladat megnyitása / fájl letöltése"),
         ("e", "válasz szerkesztése (Ctrl+S ment)"),
@@ -1607,7 +1640,11 @@ mod tests {
 
     #[test]
     fn wrap_keeps_indent() {
-        let out = wrap_indented("aaa bbb ccc\n\n\tddd https://example.com/very/long/url", 4, 20);
+        let out: Vec<String> =
+            wrap_indented("aaa bbb ccc\n\n\tddd https://example.com/very/long/url", 4, 20, Style::new())
+                .iter()
+                .map(|l| l.to_string())
+                .collect();
         assert_eq!(out[0], "    aaa bbb ccc");
         assert_eq!(out[1], "    ddd");
         assert!(out.iter().all(|l| l.starts_with("    ") && l.chars().count() <= 20));

@@ -196,7 +196,9 @@ pub fn notes(v: &Value) -> Vec<Note> {
             title: n.str_at("Cim"),
             date: n.date_at("Datum").unwrap_or_default(),
             // The formatted HTML keeps line breaks that the plain `Tartalom` drops.
-            content: strip_html(&Some(n.str_at("TartalomFormazott")).filter(|t| !t.is_empty()).unwrap_or_else(|| n.str_at("Tartalom"))),
+            content: strip_html(
+                &Some(n.str_at("TartalomFormazott")).filter(|t| !t.is_empty()).unwrap_or_else(|| n.str_at("Tartalom")),
+            ),
             teacher: n.str_at("KeszitoTanarNeve"),
         })
         .collect();

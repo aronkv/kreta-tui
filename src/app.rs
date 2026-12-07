@@ -208,6 +208,8 @@ pub struct App {
 
     pub absence_idx: usize,
     pub tasks_scroll: u16,
+    /// Show long notes in full instead of their first few lines.
+    pub tasks_expanded: bool,
 
     pub dkt_idx: usize,
     pub dkt_open: Option<DktDetail>,
@@ -255,6 +257,7 @@ impl App {
             lesson_row: 0,
             absence_idx: 0,
             tasks_scroll: 0,
+            tasks_expanded: false,
             dkt_idx: 0,
             dkt_open: None,
             dkt_file_idx: 0,
@@ -827,6 +830,7 @@ impl App {
             KeyCode::Char('j') | KeyCode::Down => self.tasks_scroll = self.tasks_scroll.saturating_add(1),
             KeyCode::Char('k') | KeyCode::Up => self.tasks_scroll = self.tasks_scroll.saturating_sub(1),
             KeyCode::Char('g') | KeyCode::Home => self.tasks_scroll = 0,
+            KeyCode::Char('e') => self.tasks_expanded = !self.tasks_expanded,
             _ => {}
         }
     }
