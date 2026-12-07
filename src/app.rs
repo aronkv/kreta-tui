@@ -162,7 +162,17 @@ impl Data {
             homework: models::homework(&raw.homework),
             notes: models::notes(&raw.notes),
             dkt: models::dkt_tasks(&raw.dkt_homework, &raw.dkt_classwork),
-            weeks: raw.timetable.iter().filter_map(|(k, v)| Some((k.parse().ok()?, models::lessons(v)))).collect(),
+            // The API's week range includes the next Monday; keep each lesson in its own week only.
+            weeks: raw
+                .timetable
+                .iter()
+                .filter_map(|(k, v)| {
+                    let monday: NaiveDate = k.parse().ok()?;
+                    let mut lessons = models::lessons(v);
+                    lessons.retain(|l| monday_of(l.start.date_naive()) == monday);
+                    Some((monday, lessons))
+                })
+                .collect(),
         }
     }
 
