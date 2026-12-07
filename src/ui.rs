@@ -103,6 +103,18 @@ fn wrap_indented(text: &str, indent: usize, width: u16, style: Style) -> Vec<Lin
     out
 }
 
+/// Hungarian suffix for a grade digit, e.g. 3 + "ra" → "asra", 5 + "hoz" → "öshöz".
+fn grade_suffix(grade: u8, case: &str) -> &'static str {
+    match (grade, case) {
+        (3, "ra") => "asra",
+        (3, _) => "ashoz",
+        (5, "ra") => "ösre",
+        (5, _) => "öshöz",
+        (_, "ra") => "esre",
+        _ => "eshez",
+    }
+}
+
 fn grade_badge(value: &str, v: u8) -> Span<'static> {
     Span::styled(format!(" {value} "), Style::new().fg(Color::Black).bg(grade_color(v)).bold())
 }
@@ -1824,17 +1836,5 @@ mod tests {
             println!("{text}");
         }
         assert!(text.contains("Fazekas Iskola 7") && text.contains("8 találat"));
-    }
-}
-
-/// Hungarian suffix for a grade digit, e.g. 3 + "ra" → "asra", 5 + "hoz" → "öshöz".
-fn grade_suffix(grade: u8, case: &str) -> &'static str {
-    match (grade, case) {
-        (3, "ra") => "asra",
-        (3, _) => "ashoz",
-        (5, "ra") => "ösre",
-        (5, _) => "öshöz",
-        (_, "ra") => "esre",
-        _ => "eshez",
     }
 }
