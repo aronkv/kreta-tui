@@ -5,13 +5,13 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::symbols;
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{
-    Axis, Bar, BarChart, BarGroup, Block, BorderType, Borders, Cell, Chart, Clear, Dataset, GraphType, Paragraph, Row,
-    Table, TableState, Tabs, Wrap,
+    Axis, Bar, BarChart, BarGroup, Block, BorderType, Borders, Cell, Chart, Clear, Dataset, GraphType, List, ListItem,
+    ListState, Paragraph, Row, Table, TableState, Tabs, Wrap,
 };
 
 use crate::api::browser::Method;
 use crate::api::models::{self, GradeKind, Justification, Lesson};
-use crate::app::{App, DktInput, Screen, Tab};
+use crate::app::{App, DktInput, Screen, Tab, TaskItem};
 use crate::stats;
 
 // ---- palette ---------------------------------------------------------------
@@ -257,10 +257,13 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             }
             Tab::Dkt => &[("↑↓", "feladat"), ("Enter", "megnyitás"), ("r", "frissít"), ("?", "súgó"), ("q", "kilép")],
             Tab::Absences => &[("↑↓", "görgetés"), ("Tab", "fül"), ("r", "frissít"), ("?", "súgó"), ("q", "kilép")],
-            Tab::Tasks if app.tasks_expanded => {
-                &[("↑↓", "görgetés"), ("e", "összecsuk"), ("r", "frissít"), ("?", "súgó"), ("q", "kilép")]
-            }
-            Tab::Tasks => &[("↑↓", "görgetés"), ("e", "kinyit"), ("r", "frissít"), ("?", "súgó"), ("q", "kilép")],
+            Tab::Tasks => &[
+                ("↑↓", "választás"),
+                ("PgUp/PgDn", "szöveg görgetése"),
+                ("r", "frissít"),
+                ("?", "súgó"),
+                ("q", "kilép"),
+            ],
             _ => &[("Tab/1-7", "fül"), ("r", "frissít"), ("?", "súgó"), ("L", "kijelentkezés"), ("q", "kilép")],
         }
     };
@@ -919,107 +922,119 @@ fn draw_absences(f: &mut Frame, app: &App, area: Rect) {
 
 // ---- tasks -----------------------------------------------------------------
 
-/// Lines of a note shown while the Tasks tab is collapsed.
-const NOTE_PREVIEW_LINES: usize = 4;
-
 fn draw_tasks(f: &mut Frame, app: &App, area: Rect) {
-    let d = &app.data;
+    let [list_area, detail_area] =
+        Layout::horizontal([Constraint::Percentage(42), Constraint::Percentage(58)]).areas(area);
     let today = Local::now().date_naive();
-    let mut lines: Vec<Line> = Vec::new();
-    // Inside the panel borders.
-    let width = area.width.saturating_sub(2);
-    let section = |lines: &mut Vec<Line>, title: &str| {
-        if !lines.is_empty() {
-            lines.push(Line::raw(""));
-        }
-        lines.push(Line::from(vec![
-            Span::raw(" "),
-            Span::styled(title.to_owned(), Style::new().fg(ACCENT).bold().add_modifier(Modifier::UNDERLINED)),
-        ]));
-    };
+    let items = app.data.task_items();
 
-    section(&mut lines, "Bejelentett számonkérések");
-    let upcoming: Vec<_> = d.exams.iter().filter(|e| e.date.date_naive() >= today).collect();
-    if upcoming.is_empty() {
-        lines.push(Line::styled("   nincs", Style::new().fg(MUTED)));
-    }
-    for e in upcoming {
-        let days = (e.date.date_naive() - today).num_days();
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!("   {:>11} ", relative_day(e.date.date_naive())),
-                Style::new()
-                    .fg(if days <= 1 {
+    // Section headers are plain rows between the entries; `selected` is the row of the chosen entry.
+    let mut rows: Vec<ListItem> = Vec::new();
+    let mut selected = None;
+    let header = |rows: &mut Vec<ListItem>, title: &str| {
+        if !rows.is_empty() {
+            rows.push(ListItem::new(""));
+        }
+        rows.push(ListItem::new(Line::styled(format!(" {title}"), Style::new().fg(ACCENT).bold())));
+    };
+    for (kind, title) in [(0, "Bejelentett számonkérések"), (1, "Házi feladatok"), (2, "Feljegyzések")] {
+        header(&mut rows, title);
+        let mut any = false;
+        for (i, item) in items.iter().enumerate() {
+            let (k, when, when_color, name, extra) = match item {
+                TaskItem::Exam(e) => {
+                    let days = (e.date.date_naive() - today).num_days();
+                    let color = if days <= 1 {
                         RED
                     } else if days <= 3 {
                         YELLOW
                     } else {
                         MUTED
-                    })
-                    .bold(),
-            ),
-            Span::styled(format!("{} ", e.date.format("%m.%d.")), Style::new().fg(MUTED)),
-            Span::styled(e.lesson.map_or(String::new(), |l| format!("{l}. óra ")), Style::new().fg(ACCENT2)),
-            Span::styled(format!("{} ", e.subject), Style::new().bold()),
-            Span::styled(format!("– {}", e.mode), Style::new().fg(MUTED)),
-            Span::styled(
-                if e.teacher.is_empty() { String::new() } else { format!(" ({})", e.teacher) },
-                Style::new().fg(MUTED),
-            ),
-        ]));
-        lines.extend(wrap_indented(&e.topic, 15, width, Style::new()));
-    }
-
-    section(&mut lines, "Házi feladatok");
-    if d.homework.is_empty() {
-        lines.push(Line::styled("   nincs", Style::new().fg(MUTED)));
-    }
-    let (upcoming_hw, past_hw): (Vec<_>, Vec<_>) = d.homework.iter().partition(|h| h.deadline.date_naive() >= today);
-    for (i, h) in upcoming_hw.into_iter().chain(past_hw.into_iter().rev()).enumerate() {
-        if i > 0 {
-            lines.push(Line::raw(""));
+                    };
+                    (0, relative_day(e.date.date_naive()), color, &e.subject, e.mode.as_str())
+                }
+                TaskItem::Homework(h) => {
+                    let overdue = h.deadline.date_naive() < today;
+                    (1, relative_day(h.deadline.date_naive()), if overdue { MUTED } else { YELLOW }, &h.subject, "")
+                }
+                TaskItem::Note(n) => (2, n.date.format("%m.%d.").to_string(), MUTED, &n.title, ""),
+            };
+            if k != kind {
+                continue;
+            }
+            any = true;
+            if i == app.tasks_idx {
+                selected = Some(rows.len());
+            }
+            // Borders, highlight symbol and the date column.
+            let room = (list_area.width as usize).saturating_sub(17);
+            rows.push(ListItem::new(Line::from(vec![
+                Span::styled(format!(" {when:>11}  "), Style::new().fg(when_color).bold()),
+                Span::styled(truncate(name, room), Style::new().bold()),
+                Span::styled(
+                    if extra.is_empty() { String::new() } else { format!("  {extra}") },
+                    Style::new().fg(MUTED),
+                ),
+            ])));
         }
-        let overdue = h.deadline.date_naive() < today;
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!("   {:>11} ", relative_day(h.deadline.date_naive())),
-                Style::new().fg(if overdue { MUTED } else { YELLOW }).bold(),
-            ),
-            Span::styled(format!("{} ", h.subject), Style::new().bold()),
-            Span::styled(format!("({})", h.teacher), Style::new().fg(MUTED)),
-        ]));
-        lines.extend(wrap_indented(&h.text, 15, width, Style::new().fg(if overdue { MUTED } else { Color::Reset })));
-    }
-
-    section(&mut lines, "Feljegyzések");
-    if d.notes.is_empty() {
-        lines.push(Line::styled("   nincs", Style::new().fg(MUTED)));
-    }
-    for (i, n) in d.notes.iter().enumerate() {
-        if i > 0 {
-            lines.push(Line::raw(""));
+        if !any {
+            rows.push(ListItem::new(Line::styled("   nincs", Style::new().fg(MUTED))));
         }
-        lines.push(Line::from(vec![
-            Span::styled(format!("   {} ", n.date.format("%Y.%m.%d.")), Style::new().fg(MUTED)),
-            Span::styled(format!("{} ", n.title), Style::new().bold()),
-            Span::styled(format!("({})", n.teacher), Style::new().fg(MUTED)),
-        ]));
-        let mut body = wrap_indented(&n.content, 15, width, Style::new());
-        if !app.tasks_expanded && body.len() > NOTE_PREVIEW_LINES + 1 {
-            let hidden = body.len() - NOTE_PREVIEW_LINES;
-            body.truncate(NOTE_PREVIEW_LINES);
-            body.push(Line::styled(
-                format!("               … még {hidden} sor (e: kinyit)"),
-                Style::new().fg(MUTED).italic(),
-            ));
-        }
-        lines.extend(body);
     }
+    let list = List::new(rows).block(panel("Teendők")).highlight_style(Style::new().bg(SURFACE)).highlight_symbol("▌");
+    let mut state = ListState::default().with_selected(selected);
+    f.render_stateful_widget(list, list_area, &mut state);
 
-    f.render_widget(
-        Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((app.tasks_scroll, 0)).block(panel("Teendők")),
-        area,
-    );
+    let Some(item) = items.get(app.tasks_idx) else {
+        f.render_widget(
+            Paragraph::new(Line::styled(" Nincs teendő.", Style::new().fg(MUTED))).block(panel("Részletek")),
+            detail_area,
+        );
+        return;
+    };
+    let meta = |label: &str, value: String| {
+        Line::from(vec![Span::styled(format!(" {label:<10}"), Style::new().fg(MUTED)), Span::raw(value)])
+    };
+    let (title, mut lines, body) = match item {
+        TaskItem::Exam(e) => {
+            let mut lines = vec![meta(
+                "Időpont",
+                format!(
+                    "{} ({}){}",
+                    e.date.format("%Y.%m.%d."),
+                    relative_day(e.date.date_naive()),
+                    e.lesson.map_or(String::new(), |l| format!(", {l}. óra"))
+                ),
+            )];
+            lines.push(meta("Mód", e.mode.clone()));
+            if !e.teacher.is_empty() {
+                lines.push(meta("Tanár", e.teacher.clone()));
+            }
+            (e.subject.as_str(), lines, e.topic.as_str())
+        }
+        TaskItem::Homework(h) => (
+            h.subject.as_str(),
+            vec![
+                meta(
+                    "Határidő",
+                    format!("{} ({})", h.deadline.format("%Y.%m.%d."), relative_day(h.deadline.date_naive())),
+                ),
+                meta("Tanár", h.teacher.clone()),
+            ],
+            h.text.as_str(),
+        ),
+        TaskItem::Note(n) => (
+            n.title.as_str(),
+            vec![meta("Dátum", n.date.format("%Y.%m.%d.").to_string()), meta("Feladó", n.teacher.clone())],
+            n.content.as_str(),
+        ),
+    };
+    let width = detail_area.width.saturating_sub(2);
+    lines.push(Line::styled(format!(" {}", "─".repeat(width.saturating_sub(2) as usize)), Style::new().fg(SURFACE)));
+    lines.extend(wrap_indented(body, 1, width.saturating_sub(1), Style::new()));
+    let scroll = app.tasks_scroll.min(lines.len().saturating_sub(1) as u16);
+    let title = truncate(title, width.saturating_sub(4) as usize);
+    f.render_widget(Paragraph::new(lines).scroll((scroll, 0)).block(panel(&title)), detail_area);
 }
 
 // ---- DKT -------------------------------------------------------------------
@@ -1417,8 +1432,8 @@ fn draw_help(f: &mut Frame) {
         ("t", "vissza a mai naphoz"),
         ("", ""),
         ("Teendők", ""),
-        ("↑↓ / j k", "görgetés"),
-        ("e", "hosszú feljegyzések kinyitása / összecsukása"),
+        ("↑↓ / j k", "elem választása"),
+        ("PgUp/PgDn / K J", "szöveg görgetése"),
         ("", ""),
         ("DKT", ""),
         ("Enter", "feladat megnyitása / fájl letöltése"),

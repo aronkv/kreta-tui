@@ -128,7 +128,29 @@ pub struct Data {
     pub weeks: BTreeMap<NaiveDate, Vec<Lesson>>,
 }
 
+/// One selectable entry of the Tasks tab.
+pub enum TaskItem<'a> {
+    Exam(&'a Exam),
+    Homework(&'a Homework),
+    Note(&'a Note),
+}
+
 impl Data {
+    /// Tasks tab entries in display order: upcoming exams, homework (upcoming
+    /// first, then past newest first), notes.
+    pub fn task_items(&self) -> Vec<TaskItem<'_>> {
+        let today = Local::now().date_naive();
+        let (upcoming_hw, past_hw): (Vec<_>, Vec<_>) =
+            self.homework.iter().partition(|h| h.deadline.date_naive() >= today);
+        self.exams
+            .iter()
+            .filter(|e| e.date.date_naive() >= today)
+            .map(TaskItem::Exam)
+            .chain(upcoming_hw.into_iter().chain(past_hw.into_iter().rev()).map(TaskItem::Homework))
+            .chain(self.notes.iter().map(TaskItem::Note))
+            .collect()
+    }
+
     fn from_raw(raw: &RawData) -> Self {
         let grades = models::grades(&raw.grades);
         Self {
@@ -207,9 +229,9 @@ pub struct App {
     pub lesson_row: usize,
 
     pub absence_idx: usize,
+    pub tasks_idx: usize,
+    /// Scroll offset of the selected entry's text.
     pub tasks_scroll: u16,
-    /// Show long notes in full instead of their first few lines.
-    pub tasks_expanded: bool,
 
     pub dkt_idx: usize,
     pub dkt_open: Option<DktDetail>,
@@ -256,8 +278,8 @@ impl App {
             day_idx: (today.weekday().num_days_from_monday() as usize).min(4),
             lesson_row: 0,
             absence_idx: 0,
+            tasks_idx: 0,
             tasks_scroll: 0,
-            tasks_expanded: false,
             dkt_idx: 0,
             dkt_open: None,
             dkt_file_idx: 0,
@@ -826,12 +848,25 @@ impl App {
     }
 
     fn tasks_key(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Char('j') | KeyCode::Down => self.tasks_scroll = self.tasks_scroll.saturating_add(1),
-            KeyCode::Char('k') | KeyCode::Up => self.tasks_scroll = self.tasks_scroll.saturating_sub(1),
-            KeyCode::Char('g') | KeyCode::Home => self.tasks_scroll = 0,
-            KeyCode::Char('e') => self.tasks_expanded = !self.tasks_expanded,
-            _ => {}
+        let last = self.data.task_items().len().saturating_sub(1);
+        let idx = match key.code {
+            KeyCode::Char('j') | KeyCode::Down => (self.tasks_idx + 1).min(last),
+            KeyCode::Char('k') | KeyCode::Up => self.tasks_idx.saturating_sub(1),
+            KeyCode::Char('g') | KeyCode::Home => 0,
+            KeyCode::Char('G') | KeyCode::End => last,
+            KeyCode::Char('J') | KeyCode::PageDown => {
+                self.tasks_scroll = self.tasks_scroll.saturating_add(5);
+                return;
+            }
+            KeyCode::Char('K') | KeyCode::PageUp => {
+                self.tasks_scroll = self.tasks_scroll.saturating_sub(5);
+                return;
+            }
+            _ => return,
+        };
+        if idx != self.tasks_idx {
+            self.tasks_idx = idx;
+            self.tasks_scroll = 0;
         }
     }
 
