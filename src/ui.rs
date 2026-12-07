@@ -6,7 +6,7 @@ use ratatui::symbols;
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{
     Axis, Bar, BarChart, BarGroup, Block, BorderType, Borders, Cell, Chart, Clear, Dataset, GraphType, List, ListItem,
-    ListState, Paragraph, Row, Table, TableState, Tabs, Wrap,
+    ListState, Padding, Paragraph, Row, Table, TableState, Tabs, Wrap,
 };
 
 use crate::api::browser::Method;
@@ -860,6 +860,7 @@ fn draw_absences(f: &mut Frame, app: &App, area: Rect) {
         ],
     )
     .header(Row::new(["Dátum", "Óra", "Tantárgy", "Típus", "Állapot", "Igazolás"]).fg(ACCENT).bold())
+    .column_spacing(3)
     .block(panel("Mulasztások"))
     .row_highlight_style(Style::new().bg(SURFACE))
     .highlight_symbol("▌");
@@ -918,7 +919,7 @@ fn draw_absences(f: &mut Frame, app: &App, area: Rect) {
         .data(BarGroup::default().bars(&bars))
         .bar_width(1)
         .bar_gap(1)
-        .block(panel("Tantárgyanként (óra)"));
+        .block(panel("Tantárgyanként (óra)").padding(Padding::new(2, 2, 1, 0)));
     f.render_widget(chart, chart_area);
 }
 
